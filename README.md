@@ -431,7 +431,9 @@ IdP 侧日志确认完整往返：`discovery → jwks → authorize(issued code)
 - Peer 按会话/设备缓存，登出/过期/吊销时释放；认证关闭时使用匿名 Peer；
 - 核心注册了 exact `/` 时让出本插件的根前缀 `''`，避免 `readResource('index.html')`
   命中 handler 而返回 404（0.9.1）；
-- 0.3.0 的 `serveResource` 多出的 `signal` / `peer` 参数一并传入（0.9.1）。
+- 0.3.0 的 `serveResource` 多出的 `signal` / `peer` 参数一并传入（0.9.1）；
+- 从外部链接进入时的 `Sec-Fetch-Site: cross-site` 顶层导航会被核心 403：
+  仅对 GET/HEAD + navigate 去掉该头，POST/API 保持 CSRF 拒绝（0.9.2）。
 
 升级到 0.9.1 后无需改配置；重启 dsh 即生效。若核心仍是 0.2.x，Provider 不会被注册，
 行为与 0.8.x 一致。

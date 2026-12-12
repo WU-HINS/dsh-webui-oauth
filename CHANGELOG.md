@@ -2,6 +2,42 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.2
+
+修复从外部链接进入应用时 dsh 0.3.0 返回 **403 forbidden**。
+
+### 根因
+
+0.3.0 的 `isTrustedApiRequest` 有一条：
+
+```js
+if (header(request.headers, "sec-fetch-site") === "cross-site") return false;
+```
+
+浏览器从**外部链接**点进 `https://<host>/` 时是顶层 GET 导航，会带
+`Sec-Fetch-Site: cross-site` 与 `Sec-Fetch-Mode: navigate`，核心直接 403
+（body `forbidden`）。地址栏直接输入/书签访问是 `none`，所以不会触发。
+
+### 修复
+
+- 注册 `webserver/request` waterfall hook：仅对 **GET/HEAD + navigate** 去掉
+  `sec-fetch-site`，让外部链接可以正常打开应用；
+- **POST/API 不变**：`cross-site` 的 POST 仍会被核心拒绝（Origin 同源校验也保持不变），
+  CSRF 防护不回退。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+| 请求 | 结果 |
+|---|---|
+| GET + `cross-site` + `navigate` + 会话 Cookie | **200** |
+| GET + `cross-site` + `navigate`，无 Cookie | 401（登录页，不再是 403） |
+| POST + `cross-site`（非导航） | 403（保持拒绝） |
+
+### 测试
+
+- `core-auth` 新增 4 项：hook 注册、GET 导航去头、next 继续、POST 保留；
+- 全量 25 个测试文件、724 项断言通过。
+
 ## 0.9.1
 
 修复 dsh 0.3.0 上认证通过后仍然 **404** 的问题。

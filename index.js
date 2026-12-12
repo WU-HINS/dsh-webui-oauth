@@ -3347,6 +3347,23 @@ export async function apply(ctx) {
   }
   installCoreAuthentication()
 
+  // 0.3.0 的 isTrustedApiRequest 对 Sec-Fetch-Site: cross-site 一律返回 403。
+  // 从外部链接点进应用（顶层 GET 导航）会带这个头，用户看到 "forbidden"。
+  // GET/HEAD 导航不改变状态，这里只对 "GET/HEAD + navigate" 去掉该头；
+  // POST/API 的 Origin 同源校验保持不变，CSRF 防护不回退。
+  if (typeof ctx.on === 'function') {
+    ctx.effect(() => ctx.on('webserver/request', (req, res, next) => {
+      try {
+        const h = req && req.headers
+        if (h && (req.method === 'GET' || req.method === 'HEAD') &&
+            h['sec-fetch-site'] === 'cross-site' && h['sec-fetch-mode'] === 'navigate') {
+          delete h['sec-fetch-site']
+        }
+      } catch (e) { /* ignore */ }
+      return next()
+    }), 'dsh-webui-oauth: cross-site navigation compatibility')
+  }
+
   const SESSION_TTL_MS = SESSION_BROWSER_TTL_MS
 
   /** 取当前请求对应的会话记录（不做续期），无效/过期返回 null。 */

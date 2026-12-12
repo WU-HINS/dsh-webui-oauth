@@ -39,6 +39,7 @@ function makeHarness(options = {}) {
   const routes = new Map()
   const providers = []
   const peers = []
+  const listeners = []
   let peerSeq = 0
   const connection = {
     authentication: {
@@ -95,8 +96,16 @@ function makeHarness(options = {}) {
     logger: { info() {}, warn() {}, error() {} },
     effect(fn) { return fn() },
     inject(deps, cb) { cb({ connection, effect: ctx.effect, logger: ctx.logger }) },
+    on(event, handler) {
+      const slot = { event, handler }
+      listeners.push(slot)
+      return () => {
+        const i = listeners.indexOf(slot)
+        if (i >= 0) listeners.splice(i, 1)
+      }
+    },
   }
-  return { ctx, webServer, providers, peers, connection, routes, setCreds: (v) => { credsText = v } }
+  return { ctx, webServer, providers, peers, connection, routes, listeners, setCreds: (v) => { credsText = v } }
 }
 
 function makeReq(url, headers = {}, body) {
@@ -231,7 +240,27 @@ try {
     eq('exact / 仍在核心', h3.webServer.exact.has('/'), true)
   }
 
-  console.log('\n— 5. 认证关闭时返回匿名 Peer —')
+  console.log('\n— 5. 跨站顶层导航兼容 —')
+  {
+    const h4 = makeHarness()
+    h4.setCreds(null)
+    await applyPlugin(h4.ctx)
+    const slot = h4.listeners.find((x) => x.event === 'webserver/request')
+    eq('注册了 webserver/request hook', !!slot, true)
+    if (slot) {
+      const req = { method: 'GET', headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' } }
+      let next = false
+      await slot.handler(req, {}, () => { next = true })
+      eq('GET 导航去掉 cross-site', req.headers['sec-fetch-site'], undefined)
+      eq('继续 next', next, true)
+
+      const post = { method: 'POST', headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors' } }
+      await slot.handler(post, {}, () => {})
+      eq('POST 保留 cross-site（CSRF 不回退）', post.headers['sec-fetch-site'], 'cross-site')
+    }
+  }
+
+  console.log('\n— 6. 认证关闭时返回匿名 Peer —')
   const h2 = makeHarness()
   h2.setCreds(null)
   await applyPlugin(h2.ctx)
