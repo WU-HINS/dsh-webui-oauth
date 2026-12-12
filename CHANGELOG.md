@@ -2,6 +2,42 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.5
+
+修复核心匿名资源被插件闸门误 401（如 `/pairing/client.js`）。
+
+### 根因
+
+0.3.0 的核心路由自带 `auth` 策略（`anonymous` / `deny` / `required` / 函数）。
+本插件的路由闸门只按"路径白名单"判断，忽略了路由上的 `auth`：
+
+- `/pairing/client.js` 是 `auth: 'anonymous'` 的 exact handler，被插件再包一层
+  `checkRequest` → 未登录直接 401；
+- `frontend-static` 的 fallback 用 `auth` 函数区分 index（required）与
+  `/assets/*`（anonymous），插件把整个 fallback 资源包了一层 → 匿名资源 401。
+
+### 修复
+
+- `wrapRoute` / `wrapUpgradeRoute`：核心路由 `auth` 为 `anonymous` / `deny` /
+  函数时，**不再叠加插件闸门**，由核心 admission 决定；
+- `wrapExistingFallback` / `registerFallback`：fallback 声明了 `auth` 时不再包装；
+- 仍然包装没有 `auth` 的旧核心路由，0.2.x 行为不变。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+| 请求（无 Cookie） | 结果 |
+|---|---|
+| `/pairing/client.js` | **200**（text/javascript，19894 bytes） |
+| `/assets/index-*.js` | **200**（633 KB） |
+| `/index.html` | 401（核心 required，正确） |
+| `/` | 401 + OAuth 按钮 |
+| `/`（带 Cookie） | 200 |
+
+### 测试
+
+- `gate-default-deny` 新增 2 项：`auth:'anonymous'` 路由匿名放行且未被替换；
+- 全量 25 个测试文件、750 项断言通过。
+
 ## 0.9.4
 
 记住「这个浏览器用过插件登录」，会话注销后 401 也回插件登录页。

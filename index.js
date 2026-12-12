@@ -2102,6 +2102,9 @@ function installRouteGate(ctx, checkRequest, log, options) {
   const wrapRoute = (route, kind) => {
     if (!route || typeof route !== 'object' || wrappedRoutes.has(route)) return false
     if (typeof route.handler !== 'function') return false
+    // 0.3.0 的核心路由自带 auth 策略：anonymous / deny / 函数都由核心 admission 决定。
+    // 这里不再叠加 Cookie 闸门，否则 /pairing/client.js 这类匿名资源会被误 401。
+    if (route.auth === 'anonymous' || route.auth === 'deny' || typeof route.auth === 'function') return false
     const path = typeof route.path === 'string' ? route.path : ''
     if (isExemptHttp(path, kind)) {
       if (kind === 'prefix' && path === '') stats.exemptPrefixes.add('(root)')
@@ -2119,6 +2122,7 @@ function installRouteGate(ctx, checkRequest, log, options) {
   const wrapUpgradeRoute = (route) => {
     if (!route || typeof route !== 'object' || wrappedRoutes.has(route)) return false
     if (typeof route.handler !== 'function') return false
+    if (route.auth === 'anonymous' || route.auth === 'deny' || typeof route.auth === 'function') return false
     const undoFn = wrapUpgrade(route)
     wrappedRoutes.set(route, { kind: 'upgrade', path: route.path || '', undo: undoFn })
     undos.push(undoFn)
@@ -2178,6 +2182,10 @@ function installRouteGate(ctx, checkRequest, log, options) {
   // 已经就位的 fallback：按形状替换（保留原值以便 undo）。
   const wrapExistingFallback = () => {
     const current = ws.fallback
+    // 核心已声明 auth 策略的 fallback（0.3.0 frontend-static 的 auth 函数）由核心 admission 决定；
+    // 再包一层 Cookie 闸门会把 /assets/* 这类匿名资源误 401。
+    if (current && typeof current === 'object' &&
+        (current.auth === 'anonymous' || current.auth === 'deny' || typeof current.auth === 'function')) return
     if (typeof current === 'function') {
       if (wrappedFallbacks.has(current)) return
       if (current.__dshWuaGated === true) return
@@ -2242,6 +2250,11 @@ function installRouteGate(ctx, checkRequest, log, options) {
   if (typeof ws.registerFallback === 'function') {
     const originalRegisterFallback = ws.registerFallback
     ws.registerFallback = function patchedRegisterFallback (fallback) {
+      // 核心已声明 auth 策略的 fallback 由核心 admission 决定，不再叠加 Cookie 闸门。
+      if (fallback && typeof fallback === 'object' &&
+          (fallback.auth === 'anonymous' || fallback.auth === 'deny' || typeof fallback.auth === 'function')) {
+        return originalRegisterFallback.call(this, fallback)
+      }
       // 三种形状都要上闸门：函数 / { resource } / { handler }。
       try {
         if (typeof fallback === 'function') {

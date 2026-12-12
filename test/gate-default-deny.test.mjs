@@ -111,8 +111,12 @@ console.log('\n— 2. 已注册的第三方读接口必须被默认拒绝 —')
   // 账号平台 OAuth 回跳
   const oauthCb = route('exact', '/oauth/callback')
   const oauthOrig = oauthCb.handler
+  // 0.3.0 核心声明 auth:'anonymous' 的路由（如 /pairing/client.js）：不应叠加插件闸门
+  const anonRoute = route('exact', '/pairing/client.js')
+  anonRoute.auth = 'anonymous'
+  const anonOrig = anonRoute.handler
 
-  for (const r of [update, font, wallpaper, upload, login, configure, oauthCb]) ws.exact.set(r.path, r)
+  for (const r of [update, font, wallpaper, upload, login, configure, oauthCb, anonRoute]) ws.exact.set(r.path, r)
   for (const r of [api, plugins, ueg, bg]) ws.prefixes.set(r.path, r)
   ws.upgrades.set('/api/remote.mux', route('upgrade', '/api/remote.mux'))
   ws.upgrades.set('/third-party/ws', route('upgrade', '/third-party/ws'))
@@ -142,6 +146,10 @@ console.log('\n— 2. 已注册的第三方读接口必须被默认拒绝 —')
 
   console.log('  · 公开白名单：匿名放行')
   eq('登录页匿名可访问', (await call(login)).status, 200)
+
+  console.log('  · 核心 auth:anonymous 路由：不叠加插件闸门')
+  eq('匿名路由匿名放行', (await call(anonRoute)).status, 200)
+  eq('匿名路由未被替换', anonRoute.handler, anonOrig)
 
   console.log('  · 官方登录回调：受会话保护，不放行匿名')
   eq('OAuth 回跳匿名被拒', (await call(oauthCb)).status, 401)
