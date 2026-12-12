@@ -317,12 +317,13 @@ let loginRes = null, stateFromCookie = null
     String(callbackRes.headers.location))
   const sess = getCookie(callbackRes, 'dsh_wua_session')
   eq('下发会话 Cookie', !!sess && sess.length > 20, String(sess))
-  // 回调成功必须【同时】下发会话 Cookie 与清除一次性 state Cookie。
-  // 二者都是 Set-Cookie：若实现用普通对象合并会互相覆盖，表现成"登录成功却没有会话"。
+  // 回调成功必须【同时】下发会话 Cookie、清除一次性 state Cookie，以及
+  // dsh_wua_used 标记（0.9.4）。三者都是 Set-Cookie：若实现用普通对象合并会互相覆盖。
   const cbs = allCookies(callbackRes)
-  eq('响应含两条 Set-Cookie', cbs.length === 2, JSON.stringify(cbs))
+  eq('响应含三条 Set-Cookie', cbs.length === 3, JSON.stringify(cbs))
   eq('其一为会话 Cookie', cbs.some((c) => c.startsWith('dsh_wua_session=')), JSON.stringify(cbs))
   eq('其二清除 state Cookie', cbs.some((c) => c.startsWith('dsh_wua_oidc_state=;')), JSON.stringify(cbs))
+  eq('其三为用过插件标记', cbs.some((c) => c.startsWith('dsh_wua_used=1;')), JSON.stringify(cbs))
   eq('token 端点收到 client_secret', (idpState.tokenBody || {}).client_secret, JSON.stringify(idpState.tokenBody))
   eq('token 端点收到 code_verifier', !!(idpState.tokenBody || {}).code_verifier, JSON.stringify(idpState.tokenBody))
   eq('token 端点回传同一 redirect_uri',

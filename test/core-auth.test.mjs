@@ -186,6 +186,7 @@ try {
   })
   const session = login.cookie
   eq('登录会话', !!session, true)
+  eq('登录设置 dsh_wua_used 标记', String(login.res.headers['Set-Cookie'] || '').includes('dsh_wua_used=1'), true)
 
   const provider = h.providers[0]
   eq('无凭据 → undefined', provider.authenticate(authRequest(null)), undefined)
@@ -254,6 +255,23 @@ try {
     eq('401 仍为 401', res.status, 401)
     eq('注入 OAuth 登录按钮', body.includes('id="dsh-wua-oauth-login"'), true)
     eq('按钮指向插件登录页', body.includes('/dsh-webui-oauth/login'), true)
+
+    const markerReq = new Request('http://dsh.test/', { headers: { cookie: 'dsh_wua_used=1' } })
+    const markerRes = await h401.webServer.exact.get('/').resource(markerReq, undefined)
+    eq('用过插件但无会话 → 302', markerRes.status, 302)
+    eq('跳转插件登录页', markerRes.headers.get('location'), '/dsh-webui-oauth/login')
+  }
+  {
+    const hBack = makeHarness({ coreRoot: true })
+    hBack.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+    await applyPlugin(hBack.ctx)
+    const login = await call(hBack, '/dsh-webui-oauth/login', {
+      method: 'POST', headers: jsonHeaders(),
+      body: JSON.stringify({ username: 'admin', password: 'Admin#Passw0rd!' }),
+    })
+    const req = new Request('http://dsh.test/', { headers: { cookie: 'dsh_wua_session=' + login.cookie } })
+    const res = await hBack.webServer.exact.get('/').resource(req, undefined)
+    eq('200 页面回填 used 标记', String(res.headers.get('set-cookie') || '').includes('dsh_wua_used=1'), true)
   }
   {
     const h200 = makeHarness({ coreRoot: true })

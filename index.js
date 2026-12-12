@@ -828,6 +828,15 @@ function clearSessionCookie() {
   return COOKIE_NAME + '=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'
 }
 
+// 「这个浏览器用过本插件登录」的持久标记：与凭据无关，只用于核心 401 页的分流。
+// 登出/吊销后仍然保留，这样再次遇到 401 会直接回插件登录页，而不是核心登录页。
+const USED_COOKIE = 'dsh_wua_used=1; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly'
+
+/** 请求是否带「用过插件登录」标记。 */
+function usedPlugin(req) {
+  return cookieOf(req, 'dsh_wua_used') === '1'
+}
+
 /**
  * H3: 持久化会话存储。
  * - 内存 Map 为热路径；每次创建/删除都追加 JSONL 事件（add/remove），启动时重放恢复。
@@ -3749,7 +3758,7 @@ export async function apply(ctx) {
             return
           }
           const s = createSession(username, ttlOf(creds), req)
-          res.setHeader('Set-Cookie', sessionCookie(s.token, s.maxAge))
+          res.setHeader('Set-Cookie', [sessionCookie(s.token, s.maxAge), USED_COOKIE])
           await auditLog(ctx, 'login_success', { username, ip: meta.ip, ua: meta.ua })
           const next = safeNextPath(body.next)
           sendJson(res, 200, { ok: true, redirect: next || postLoginRedirect(ctx, req) })
@@ -3813,7 +3822,7 @@ export async function apply(ctx) {
         enabledFlag = true
         coreDropPeer('anon')
         const s = createSession(username, TTL_DEFAULT, req)
-        res.setHeader('Set-Cookie', sessionCookie(s.token, s.maxAge))
+        res.setHeader('Set-Cookie', [sessionCookie(s.token, s.maxAge), USED_COOKIE])
         await auditLog(ctx, 'setup_success', { username, ip: meta.ip, ua: meta.ua })
         sendJson(res, 200, { ok: true, redirect: postLoginRedirect(ctx, req) })
       } catch (e) {
@@ -4708,7 +4717,7 @@ export async function apply(ctx) {
           }
         } else {
           const s = createSession(username, ttl, req)
-          res.setHeader('Set-Cookie', sessionCookie(s.token, s.maxAge))
+          res.setHeader('Set-Cookie', [sessionCookie(s.token, s.maxAge), USED_COOKIE])
         }
         const detailParts = []
         if (!keepPassword) detailParts.push('密码已修改')
@@ -5214,7 +5223,7 @@ export async function apply(ctx) {
         res.writeHead(302, {
           // 有 next（例如设备批准页）就回原页面；否则回应用根并带核心 launch token。
           location: st.next || postLoginRedirect(ctx, req),
-          'Set-Cookie': [sessionCookie(s.token, s.maxAge), clearStateCookie['Set-Cookie']],
+          'Set-Cookie': [sessionCookie(s.token, s.maxAge), clearStateCookie['Set-Cookie'], USED_COOKIE],
         })
         res.end()
       } catch (e) {
@@ -5461,10 +5470,18 @@ export async function apply(ctx) {
       root.resource = async (request, admitted) => {
         const response = await original(request, admitted)
         try {
+          const reqLike = authRequestOf(request)
           if (response && response.status === 401) {
             // 已有本插件会话（OAuth/密码登录过）：不显示核心登录页，交给插件做
             // 正常的全链路跳转（登录页检测到有效会话 → 回 postLoginRedirect）。
-            if (enabledFlag && checkRequest(authRequestOf(request))) {
+            if (enabledFlag && checkRequest(reqLike)) {
+              return new Response(null, {
+                status: 302,
+                headers: { location: '/dsh-webui-oauth/login', 'cache-control': 'no-store' },
+              })
+            }
+            // 以前用过插件登录、但会话已注销：同样回插件登录页，而不是核心登录页。
+            if (enabledFlag && usedPlugin(reqLike)) {
               return new Response(null, {
                 status: 302,
                 headers: { location: '/dsh-webui-oauth/login', 'cache-control': 'no-store' },
@@ -5481,6 +5498,16 @@ export async function apply(ctx) {
                 headers: response.headers,
               })
             }
+          }
+          // 回填标记：已有有效会话但还没带 dsh_wua_used 的老浏览器，第一次访问 / 时补上。
+          if (response && response.status !== 401 && enabledFlag && checkRequest(reqLike) && !usedPlugin(reqLike)) {
+            const headers = new Headers(response.headers)
+            headers.append('set-cookie', USED_COOKIE)
+            return new Response(response.body, {
+              status: response.status,
+              statusText: response.statusText,
+              headers,
+            })
           }
         } catch (e) { /* 保持原响应 */ }
         return response
