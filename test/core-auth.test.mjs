@@ -1,0 +1,237 @@
+/**
+ * dsh 0.3.0 认证门适配测试。
+ *
+ * 覆盖：
+ *  - 公开端点注册为 auth:'anonymous'（登录/初始化/OIDC/设备页/中转子窗口）
+ *  - connection.authentication provider 把 dsh_wua_session / 设备 Bearer 映射为 Peer
+ *  - 会话登出、设备吊销时 Peer 被释放，provider 返回 undefined
+ *  - 认证关闭时 provider 返回匿名 Peer
+ *
+ * 运行：node test/core-auth.test.mjs
+ */
+import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { apply as applyPlugin, DATA_DIR, hashPassword } from '../index.js'
+
+let pass = 0, fail = 0
+function eq(name, got, want) {
+  if (got === want) { pass++; console.log('  ok   ' + name + '  -> ' + JSON.stringify(got)) }
+  else { fail++; console.log('  FAIL ' + name + '  got ' + JSON.stringify(got) + ' want ' + JSON.stringify(want)) }
+}
+
+const RUNTIME = ['setup-token', 'sessions.jsonl', 'audit.jsonl', 'dsh-webui-auth.json', 'dsh-webui-oauth.json', 'devices.jsonl']
+const snapshots = new Map()
+for (const f of RUNTIME) {
+  const p = join(DATA_DIR, f)
+  snapshots.set(p, existsSync(p) ? readFileSync(p) : null)
+}
+function restore() {
+  for (const [p, content] of snapshots) {
+    try { if (content === null) { if (existsSync(p)) unlinkSync(p) } else writeFileSync(p, content) } catch (e) { /* ignore */ }
+  }
+}
+for (const f of RUNTIME) { try { unlinkSync(join(DATA_DIR, f)) } catch (e) { /* ignore */ } }
+
+function makeHarness() {
+  let credsText = null
+  let oidcText = null
+  const routes = new Map()
+  const providers = []
+  const peers = []
+  let peerSeq = 0
+  const connection = {
+    authentication: {
+      register(provider) {
+        providers.push(provider)
+        return async () => {
+          const i = providers.indexOf(provider)
+          if (i >= 0) providers.splice(i, 1)
+        }
+      },
+    },
+    createPeer(options) {
+      const peer = {
+        id: 'peer-' + (++peerSeq),
+        principal: options && options.principal,
+        signal: new AbortController().signal,
+        disposed: false,
+        dispose: async () => { peer.disposed = true },
+      }
+      peers.push(peer)
+      return peer
+    },
+  }
+  const webServer = {
+    port: 3080,
+    prefixes: new Map([['/api', {}], ['', {}], ['/plugins', {}]]),
+    upgrades: new Map([['/api/remote.mux', {}]]),
+    exact: new Map(),
+    fallback: undefined,
+    register(r) { routes.set(r.path, r); return r },
+  }
+  const ctx = {
+    fs: {
+      async resolve(p) { return { displayPath: p } },
+      async readText(target) {
+        const p = typeof target === 'string' ? target : (target && target.displayPath) || ''
+        if (p.endsWith('dsh-webui-auth.json')) return credsText
+        if (p.endsWith('dsh-webui-oauth.json')) return oidcText
+        try { return readFileSync(p, 'utf8') } catch (e) { return null }
+      },
+      async writeText(target, data) {
+        const p = typeof target === 'string' ? target : (target && target.displayPath) || ''
+        if (p.endsWith('dsh-webui-auth.json')) { credsText = data; return }
+        if (p.endsWith('dsh-webui-oauth.json')) { oidcText = data; return }
+        writeFileSync(p, data)
+      },
+    },
+    webServer,
+    get(ns) {
+      if (ns === 'settings') return { get: () => undefined }
+      if (ns === 'connection') return { authenticatedUrl: (b) => b + '/?token=launch' }
+      return undefined
+    },
+    logger: { info() {}, warn() {}, error() {} },
+    effect(fn) { return fn() },
+    inject(deps, cb) { cb({ connection, effect: ctx.effect, logger: ctx.logger }) },
+  }
+  return { ctx, webServer, providers, peers, connection, routes, setCreds: (v) => { credsText = v } }
+}
+
+function makeReq(url, headers = {}, body) {
+  const listeners = new Map()
+  const req = {
+    method: 'GET', url,
+    headers: { host: '127.0.0.1:3080', 'user-agent': 'core-auth-test', ...headers },
+    socket: { remoteAddress: '203.0.113.7' },
+    on(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); return req },
+  }
+  if (body !== undefined) {
+    setImmediate(() => {
+      for (const fn of listeners.get('data') || []) fn(Buffer.from(String(body)))
+      for (const fn of listeners.get('end') || []) fn()
+    })
+  }
+  return req
+}
+function makeRes() {
+  return {
+    status: null, headers: {}, body: null,
+    writeHead(s, h) { this.status = s; if (h) for (const k of Object.keys(h)) this.headers[k] = h[k] },
+    setHeader(k, v) { this.headers[k] = v },
+    end(b) { this.body = b },
+  }
+}
+const cookieOf = (res, name) => {
+  const sc = res.headers && res.headers['Set-Cookie']
+  if (!sc) return null
+  for (const one of (Array.isArray(sc) ? sc : [sc])) {
+    const m = new RegExp('(?:^|;\\s*)' + name + '=([^;]*)').exec(one)
+    if (m) return m[1]
+  }
+  return null
+}
+async function call(h, path, { url, headers, method, body } = {}) {
+  const r = makeRes()
+  const req = makeReq(url || path, headers || {}, body)
+  if (method) req.method = method
+  await h.routes.get(path).handler(req, r)
+  let json = null
+  try { json = JSON.parse(r.body || '{}') } catch (e) { json = null }
+  return { res: r, status: r.status, json, cookie: cookieOf(r, 'dsh_wua_session') }
+}
+const jsonHeaders = (session) => ({ 'content-type': 'application/json', ...(session ? { cookie: 'dsh_wua_session=' + session } : {}) })
+
+function authRequest(cookie, authorization) {
+  const headers = new Headers()
+  if (cookie) headers.set('cookie', 'dsh_wua_session=' + cookie)
+  if (authorization) headers.set('authorization', authorization)
+  return {
+    headers,
+    url: new URL('http://dsh.test/'),
+    method: 'GET',
+    socket: { remoteAddress: '203.0.113.7' },
+  }
+}
+
+try {
+  console.log('— 1. 公开端点的 auth 策略 —')
+  const h = makeHarness()
+  h.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+  await applyPlugin(h.ctx)
+
+  eq('注册了一个认证 provider', h.providers.length, 1)
+  const route = (p) => h.routes.get('/dsh-webui-oauth' + p)
+  for (const p of ['/login', '/setup', '/oidc/login', '/oidc/callback', '/device', '/device/authorize', '/device/token', '/relay-window']) {
+    eq('匿名端点 ' + p, route(p) && route(p).auth, 'anonymous')
+  }
+  for (const p of ['/status', '/configure', '/logout', '/sessions', '/devices', '/device/approve']) {
+    eq('受保护端点 ' + p, route(p) && route(p).auth, undefined)
+  }
+
+  console.log('\n— 2. Cookie → Peer（缓存 / 无效 / 登出释放）—')
+  const login = await call(h, '/dsh-webui-oauth/login', {
+    method: 'POST', headers: jsonHeaders(),
+    body: JSON.stringify({ username: 'admin', password: 'Admin#Passw0rd!' }),
+  })
+  const session = login.cookie
+  eq('登录会话', !!session, true)
+
+  const provider = h.providers[0]
+  eq('无凭据 → undefined', provider.authenticate(authRequest(null)), undefined)
+  eq('无效 Cookie → undefined', provider.authenticate(authRequest('bogus')), undefined)
+  const peer1 = provider.authenticate(authRequest(session))
+  eq('有效 Cookie → Peer', !!peer1, true)
+  const peer2 = provider.authenticate(authRequest(session))
+  eq('同一会话复用 Peer', peer2 === peer1, true)
+  await call(h, '/dsh-webui-oauth/logout', { method: 'POST', headers: jsonHeaders(session) })
+  eq('登出后 → undefined', provider.authenticate(authRequest(session)), undefined)
+  eq('登出后 Peer 已释放', peer1.disposed, true)
+
+  console.log('\n— 3. 设备 Bearer → Peer（吊销释放）—')
+  const login2 = await call(h, '/dsh-webui-oauth/login', {
+    method: 'POST', headers: jsonHeaders(),
+    body: JSON.stringify({ username: 'admin', password: 'Admin#Passw0rd!' }),
+  })
+  const session2 = login2.cookie
+  const authz = await call(h, '/dsh-webui-oauth/device/authorize', {
+    method: 'POST', headers: jsonHeaders(),
+    body: JSON.stringify({ client_id: 'dsh-app', client_name: 'core-auth-test' }),
+  })
+  const deviceCode = authz.json.device_code
+  const userCode = authz.json.user_code
+  await call(h, '/dsh-webui-oauth/device/approve', {
+    method: 'POST', headers: jsonHeaders(session2),
+    body: JSON.stringify({ user_code: userCode, action: 'approve' }),
+  })
+  const tokenRes = await call(h, '/dsh-webui-oauth/device/token', {
+    method: 'POST', headers: jsonHeaders(),
+    body: JSON.stringify({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: deviceCode, client_id: 'dsh-app' }),
+  })
+  const accessToken = tokenRes.json.access_token
+  const devicePeer = provider.authenticate(authRequest(null, 'Bearer ' + accessToken))
+  eq('设备 Bearer → Peer', !!devicePeer, true)
+
+  const list = await call(h, '/dsh-webui-oauth/devices', { headers: { cookie: 'dsh_wua_session=' + session2 } })
+  const deviceId = list.json.devices[0].id
+  await call(h, '/dsh-webui-oauth/devices/revoke', {
+    method: 'POST', headers: jsonHeaders(session2),
+    body: JSON.stringify({ id: deviceId }),
+  })
+  eq('设备吊销后 → undefined', provider.authenticate(authRequest(null, 'Bearer ' + accessToken)), undefined)
+  eq('设备 Peer 已释放', devicePeer.disposed, true)
+
+  console.log('\n— 4. 认证关闭时返回匿名 Peer —')
+  const h2 = makeHarness()
+  h2.setCreds(null)
+  await applyPlugin(h2.ctx)
+  eq('关闭时也注册 provider', h2.providers.length, 1)
+  const anonPeer = h2.providers[0].authenticate(authRequest(null))
+  eq('关闭时任意请求 → Peer', !!anonPeer, true)
+  eq('匿名 Peer 复用', h2.providers[0].authenticate(authRequest(null)) === anonPeer, true)
+} finally {
+  restore()
+}
+
+console.log('\n' + pass + ' passed, ' + fail + ' failed')
+process.exit(fail === 0 ? 0 : 1)

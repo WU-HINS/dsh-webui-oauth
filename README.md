@@ -418,6 +418,24 @@ IdP 侧日志确认完整往返：`discovery → jwks → authorize(issued code)
 
 复现方式见 `test/oidc-redirect-matrix.test.mjs`（无需外部依赖的单元回归，已接入 `npm test`）。
 
+## dsh 0.3.0+ 的核心认证门
+
+0.3.0 起，`webserver/authorize` 在插件路由之前执行。没有 Provider 认可
+`dsh_wua_session` 时，连登录页都会 401（"Connect to this Host"）。
+
+0.9.0 的适配：
+
+- 注册 `connection.authentication` Provider，把会话 Cookie / 设备 Bearer 映射为核心 Peer；
+- 公开端点标 `auth: 'anonymous'`（登录、初始化、OIDC、设备页/授权、中转子窗口）；
+- 受保护端点保持 `required`，由 Provider 放行；
+- Peer 按会话/设备缓存，登出/过期/吊销时释放；认证关闭时使用匿名 Peer。
+
+升级到 0.9.0 后无需改配置；重启 dsh 即生效。若核心仍是 0.2.x，Provider 不会被注册，
+行为与 0.8.x 一致。
+
+实测（dsh 0.3.0-rc.1）：登录页 200；无 Cookie 的受保护端点 401；带 Cookie / 设备 Bearer
+的受保护端点 200；吊销后 401。
+
 ## 设备授权（App / CLI，OAuth 2.1 device flow）
 
 给没有浏览器 Cookie 的客户端（dsh-Go 等 App、CLI）使用的第二套凭据。流程遵循 RFC 8628，**无回调**：

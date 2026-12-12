@@ -3201,6 +3201,7 @@ export async function apply(ctx) {
     if (!s) return false
     if (s.expiresAt <= Date.now()) {
       sessions.delete(token)
+      coreDropPeer('s:' + token)
       return false
     }
     // 浏览器标识以**当前 HTTP 请求**为准，实时刷新（UA / IP / 系统 / 浏览器 / 设备）。
@@ -3223,6 +3224,119 @@ export async function apply(ctx) {
     return true
   }
 
+  // ---------------- dsh 0.3.0：把插件会话接入核心认证门 ----------------
+  //
+  // 0.3.0 的 webserver/authorize 会先调用 connection.authentication.authenticate()。
+  // 如果没有 provider 认可 dsh_wua_session，连 /dsh-webui-oauth/login 都会 401
+  // （"Connect to this Host"）。这里注册一个 provider，把浏览器会话 / 设备 Bearer
+  // 映射成核心 Peer；公开端点已在注册时标了 auth:'anonymous'。
+  const corePeers = new Map()
+  let coreConnection = null
+  let corePeerSweepAt = 0
+  let coreAuthInstalled = false
+
+  function authRequestOf(request) {
+    const headers = {}
+    const raw = request && request.headers
+    if (raw && typeof raw.forEach === 'function') {
+      raw.forEach((value, key) => { headers[String(key).toLowerCase()] = value })
+    } else if (raw && typeof raw === 'object') {
+      for (const key of Object.keys(raw)) headers[key.toLowerCase()] = raw[key]
+    }
+    return {
+      headers,
+      socket: request && request.socket,
+      url: request && request.url ? String(request.url) : '/',
+      method: request && request.method,
+    }
+  }
+
+  function coreDropPeer(key) {
+    const peer = corePeers.get(key)
+    if (peer === undefined) return
+    corePeers.delete(key)
+    try {
+      if (typeof peer.dispose === 'function') {
+        const done = peer.dispose()
+        if (done && typeof done.catch === 'function') done.catch(() => {})
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function corePeerFor(key) {
+    if (coreConnection === null || typeof coreConnection.createPeer !== 'function') return undefined
+    const existing = corePeers.get(key)
+    if (existing !== undefined) {
+      if (existing.signal && existing.signal.aborted) corePeers.delete(key)
+      else return existing
+    }
+    try {
+      const peer = coreConnection.createPeer({ principal: { kind: 'owner' } })
+      corePeers.set(key, peer)
+      return peer
+    } catch (e) {
+      return undefined
+    }
+  }
+
+  function coreSweepPeers() {
+    const now = Date.now()
+    if (now - corePeerSweepAt < 60000) return
+    corePeerSweepAt = now
+    for (const key of [...corePeers.keys()]) {
+      if (key === 'anon') {
+        if (enabledFlag) coreDropPeer(key)
+        continue
+      }
+      if (key.startsWith('s:')) {
+        if (!sessions.get(key.slice(2))) coreDropPeer(key)
+      } else if (key.startsWith('d:')) {
+        const dev = devices.live.get(key.slice(2))
+        if (!dev || dev.revokedAt) coreDropPeer(key)
+      }
+    }
+  }
+
+  function installCoreAuthentication() {
+    if (typeof ctx.inject !== 'function') return
+    // Cordis 的 inject 守卫按服务名逐个授权：只注入 'connection' 时访问
+    // connection.authentication 会抛 "cannot get property ... without inject"，
+    // 必须把子服务 'connection.authentication' 一起注入。
+    ctx.inject(['connection', 'connection.authentication'], (c) => {
+      const conn = c && c.connection
+      const auth = conn && conn.authentication
+      if (!conn || !auth || typeof auth.register !== 'function') return
+      if (coreAuthInstalled) return
+      coreAuthInstalled = true
+      coreConnection = conn
+      const off = auth.register({
+        authenticate(request) {
+          if (!enabledFlag) return corePeerFor('anon')
+          const req = authRequestOf(request)
+          if (!checkRequest(req)) return undefined
+          const bearer = bearerOf(req)
+          if (bearer) {
+            const dev = devices.findByToken(bearer)
+            return dev ? corePeerFor('d:' + dev.id) : undefined
+          }
+          const token = cookieOf(req, COOKIE_NAME)
+          return token ? corePeerFor('s:' + token) : undefined
+        },
+      })
+      const cleanup = () => {
+        try {
+          const done = off()
+          if (done && typeof done.catch === 'function') done.catch(() => {})
+        } catch (e) { /* ignore */ }
+        for (const key of [...corePeers.keys()]) coreDropPeer(key)
+        coreConnection = null
+        coreAuthInstalled = false
+      }
+      if (typeof c.effect === 'function') c.effect(() => cleanup, 'dsh-webui-oauth: core authentication provider')
+    })
+  }
+  installCoreAuthentication()
+
   const SESSION_TTL_MS = SESSION_BROWSER_TTL_MS
 
   /** 取当前请求对应的会话记录（不做续期），无效/过期返回 null。 */
@@ -3233,6 +3347,7 @@ export async function apply(ctx) {
     if (!s) return null
     if (s.expiresAt <= Date.now()) {
       sessions.delete(token)
+      coreDropPeer('s:' + token)
       return null
     }
     return s
@@ -3277,17 +3392,26 @@ export async function apply(ctx) {
       if (sessionFingerprint(old) !== fp) continue
       if (now - (old.lastSeenAt || old.createdAt || 0) > 60000) stale.push(tok)
     }
-    for (const tok of stale) sessions.delete(tok)
+    for (const tok of stale) {
+      sessions.delete(tok)
+      coreDropPeer('s:' + tok)
+    }
     return { token, maxAge: ttl > 0 ? ttl * 3600 : undefined }
   }
 
   function destroySession(req) {
     const token = cookieOf(req, COOKIE_NAME)
-    if (token) sessions.delete(token)
+    if (token) {
+      sessions.delete(token)
+      coreDropPeer('s:' + token)
+    }
   }
 
   function destroyAllSessionsExcept(keepToken) {
     sessions.deleteAllExcept(keepToken)
+    for (const key of [...corePeers.keys()]) {
+      if (key.startsWith('s:') && key.slice(2) !== keepToken) coreDropPeer(key)
+    }
   }
 
   // ---------------- 「仅允许 SSO」 ----------------
@@ -3426,7 +3550,10 @@ export async function apply(ctx) {
     const now = Date.now()
     for (const [k, s] of sessions.live) {
       if (s.expiresAt <= now || (typeof s.reauthAt === 'number' && now - s.reauthAt >= REAUTH_WINDOW_MS)) {
-        if (s.expiresAt <= now) sessions.delete(k)
+        if (s.expiresAt <= now) {
+          sessions.delete(k)
+          coreDropPeer('s:' + k)
+        }
         else delete s.reauthAt
       }
     }
@@ -3436,6 +3563,7 @@ export async function apply(ctx) {
       try { sessions.compact(); devices.compact() } catch (e) { /* 压缩失败不影响运行 */ }
     }
     purgeExpiredOidcStates()
+    coreSweepPeers()
     try {
       const creds = await readCredentials(ctx)
       enabledFlag = isEnabled(creds)
@@ -3491,6 +3619,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/login',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method === 'GET' || req.method === 'HEAD') {
@@ -3609,6 +3738,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/setup',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method !== 'POST') {
@@ -3654,6 +3784,7 @@ export async function apply(ctx) {
         await writeCredentials(ctx, { v: 3, username, hash: await hashPassword(password), ttl: TTL_DEFAULT })
         try { unlinkSync(DATA_DIR + '/setup-token') } catch (e) { /* already gone */ }
         enabledFlag = true
+        coreDropPeer('anon')
         const s = createSession(username, TTL_DEFAULT, req)
         res.setHeader('Set-Cookie', sessionCookie(s.token, s.maxAge))
         await auditLog(ctx, 'setup_success', { username, ip: meta.ip, ua: meta.ua })
@@ -3820,6 +3951,7 @@ export async function apply(ctx) {
           return
         }
         sessions.delete(target)
+        coreDropPeer('s:' + target)
         const meta = requestMeta(req)
         await auditLog(ctx, 'session_revoked', { username: null, ip: meta.ip, ua: meta.ua, detail: id })
         sendJson(res, 200, { ok: true })
@@ -3833,6 +3965,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/relay-window',
+    auth: 'anonymous',
     handler: async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { error: '仅支持 GET' })
@@ -3861,6 +3994,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/device/authorize',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method !== 'POST') {
@@ -3926,6 +4060,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/device/token',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method !== 'POST') {
@@ -3996,6 +4131,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/device',
+    auth: 'anonymous',
     handler: async (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         sendJson(res, 405, { error: '仅支持 GET' })
@@ -4149,6 +4285,7 @@ export async function apply(ctx) {
           sendJson(res, 200, { ok: false, error: 'not-found' })
           return
         }
+        coreDropPeer('d:' + id)
         const meta = requestMeta(req)
         await auditLog(ctx, 'device_revoke', { username: null, ip: meta.ip, ua: meta.ua, detail: id })
         sendJson(res, 200, { ok: true })
@@ -4528,6 +4665,7 @@ export async function apply(ctx) {
         // 不必等后台定时器（否则用户保存后要最多 60 秒才看到效果）。
         await refreshSsoOnly(credsOut)
         enabledFlag = true
+        coreDropPeer('anon')
         let revoked = 0
         if (wasEnabled) {
           // 只有**改密码**才需要吊销其它浏览器会话；只改 TTL/OIDC 配置不应该
@@ -4588,6 +4726,9 @@ export async function apply(ctx) {
         }
         await writeCredentials(ctx, { v: 1, enabled: false })
         sessions.clear()
+        for (const key of [...corePeers.keys()]) {
+          if (key.startsWith('s:')) coreDropPeer(key)
+        }
         res.setHeader('Set-Cookie', clearSessionCookie())
         enabledFlag = false
         await auditLog(ctx, 'disable_success', { username: creds.username, ip: meta.ip, ua: meta.ua })
@@ -4707,6 +4848,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/oidc/login',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -4852,6 +4994,7 @@ export async function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/dsh-webui-oauth/oidc/callback',
+    auth: 'anonymous',
     handler: async (req, res) => {
       try {
         if (req.method !== 'GET' && req.method !== 'HEAD') {

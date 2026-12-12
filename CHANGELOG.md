@@ -2,6 +2,50 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.0
+
+适配 dsh **0.3.0** 的核心认证门（`webserver/authorize` + `connection.authentication`）。
+
+### 背景
+
+0.3.0 把认证提升成核心的一等层：`webserver/authorize` 会在插件路由之前执行，
+没有 Provider 认可 `dsh_wua_session` 时，**连 `/dsh-webui-oauth/login` 都会 401**
+（"Connect to this Host"）。0.8.4 只包了 `ctx.webServer` 的路由，所以升级后整个
+插件被挡在门外。
+
+### 适配内容
+
+- 注册 `connection.authentication` Provider：把浏览器会话 Cookie 与设备 Bearer
+  映射为核心 `Peer`（每个会话 / 设备缓存一个，吊销 / 过期 / 登出时释放）；
+- 公开端点注册为 `auth: 'anonymous'`：`login`、`setup`、`oidc/login`、
+  `oidc/callback`、`device`、`device/authorize`、`device/token`、`relay-window`；
+- 受保护端点（`status`、`configure`、`sessions`、`devices`、`device/approve` 等）
+  保持默认 `required`，由 Provider 的 Peer 放行；
+- 认证关闭时返回一个匿名 Peer（整个应用按设计开放）；
+- Cordis 的 inject 守卫按服务名授权：同时注入 `connection` 与
+  `connection.authentication`，否则访问子服务会抛
+  `cannot get property "connection.authentication" without inject`。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+| 请求 | 结果 |
+|---|---|
+| `GET /dsh-webui-oauth/login`（无 Cookie） | **200** |
+| `GET /dsh-webui-oauth/status`（无 Cookie） | 401 |
+| `GET /status`（带会话 Cookie） | **200** |
+| `GET /devices`（带会话 Cookie） | **200** |
+| `GET /status`（设备 Bearer） | **200** |
+| 设备吊销后同一 Bearer | 401 |
+
+> 最小测试 profile 没有静态前端，`/` 在它里面是 404；这是 profile 组成问题，
+> 认证门本身已从 401 变为放行（带 Cookie 的受保护端点均为 200）。
+
+### 测试
+
+- 新增 `test/core-auth.test.mjs`（28 项）：公开端点 `auth` 策略、Cookie/Bearer →
+  Peer、缓存与释放、认证关闭时的匿名 Peer；
+- 全量 25 个测试文件、718 项断言通过。
+
 ## 0.8.4
 
 会话/设备 JSONL 落盘节流 + 每小时压缩，解决长时间运行后 `sessions.jsonl` 无限增长。
