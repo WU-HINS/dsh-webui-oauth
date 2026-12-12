@@ -1808,20 +1808,30 @@ function wantsHtml(req) {
  * @returns {Promise<boolean>} 是否已由 fallback 处理；false 表示没有 fallback，
  *   调用方应自行返回 404（不要把"没有 fallback"误报成 500）。
  */
-export async function serveFallback(ctx, req, res) {
+export async function serveFallback(ctx, req, res, peer) {
   const ws = ctx && ctx.webServer
   if (!ws) return false
   const fallback = ws.fallback
   if (typeof fallback === 'function') {
-    await fallback(req, res)
+    await fallback(req, res, peer)
     return true
   }
   if (fallback && typeof fallback.resource === 'function' && typeof ws.serveResource === 'function') {
-    await ws.serveResource(req, res, new URL(req.url || '/', 'http://x'), fallback.resource)
+    // 0.3.0 的 serveResource(req, res, target, resource, signal, peer) 比 0.2.x
+    // 多了 signal 与 peer：signal 缺失会在 writeResponse 里抛错（→ 404/500），
+    // peer 缺失会让静态前端无法渲染 index（拿不到当前身份）。这里补全两者。
+    const controller = new AbortController()
+    const onClose = () => { try { controller.abort() } catch (e) { /* ignore */ } }
+    if (res && typeof res.once === 'function') res.once('close', onClose)
+    try {
+      await ws.serveResource(req, res, new URL(req.url || '/', 'http://x'), fallback.resource, controller.signal, peer)
+    } finally {
+      if (res && typeof res.off === 'function') res.off('close', onClose)
+    }
     return true
   }
   if (fallback && typeof fallback.handler === 'function') {
-    await fallback.handler(req, res)
+    await fallback.handler(req, res, peer)
     return true
   }
   return false
@@ -2119,13 +2129,13 @@ function installRouteGate(ctx, checkRequest, log, options) {
   const gateFallback = (handler) => {
     if (typeof handler !== 'function' || wrappedFallbacks.has(handler)) return handler
     const original = handler
-    const gated = async (req, res) => {
+    const gated = async (req, res, peer) => {
       if (!checkRequest(req)) {
         res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
         res.end('unauthorized')
         return
       }
-      return original(req, res)
+      return original(req, res, peer)
     }
     wrappedFallbacks.add(original)
     fallbackWrapped = true
@@ -5341,10 +5351,11 @@ export async function apply(ctx) {
   // ---------------- 传输层拦截 ----------------
 
   // 兜底拦截：所有未被 exact / 更长前缀认领的请求（index.html、/assets/*、SPA 路由等）
-  ctx.effect(() => ctx.webServer.register({
+  let rootRouteOff = null
+  const rootRouteRegister = () => ctx.webServer.register({
     kind: 'prefix',
     path: '',
-    handler: async (req, res) => {
+    handler: async (req, res, peer) => {
       try {
         // ─────── 宿主适配层（DSH Desktop）· 整体摘除时删掉本块 ───────
         // 必须在认证判定之前：退出登录是客户端自己 location.href = '/'，
@@ -5376,7 +5387,7 @@ export async function apply(ctx) {
           }
           // fallback 可能是函数，也可能是 { resource }（0.2.2-rc.1+）。
           // 交给 serveFallback 统一分派，避免 TypeError → 500 空响应。
-          if (await serveFallback(ctx, req, res)) return
+          if (await serveFallback(ctx, req, res, peer)) return
           // 形态不认识 / 核心还没注册：明确报一次，并回带说明的 404，
           // 不要留一个空 body 让运维去猜。
           reportFallbackProblem(ctx)
@@ -5395,7 +5406,47 @@ export async function apply(ctx) {
         }
       }
     },
-  }), 'dsh-webui-oauth: transport gate')
+  })
+  ctx.effect(() => {
+    const off = rootRouteRegister()
+    rootRouteOff = typeof off === 'function' ? off : null
+    return () => {
+      if (typeof off === 'function') {
+        try { off() } catch (e) { /* ignore */ }
+      }
+    }
+  }, 'dsh-webui-oauth: transport gate')
+
+  // 0.3.0 的 remote-connection 注册了 exact '/' route，并调用 webServer.readResource('index.html')。
+  // 如果本插件还占着 prefix '' 的 handler，readResource 会匹配到这个 handler（不是 resource），
+  // 直接返回 404。核心已有 '/' 时让出根前缀，由核心的 '/' + frontend-static 处理。
+  const releaseRootIfCoreOwns = () => {
+    try {
+      const exact = ctx.webServer && ctx.webServer.exact
+      if (!exact || typeof exact.has !== 'function' || !exact.has('/')) return false
+      if (rootRouteOff !== null) {
+        const off = rootRouteOff
+        rootRouteOff = null
+        try { off() } catch (e) { /* ignore */ }
+      }
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+  if (!releaseRootIfCoreOwns()) {
+    const rootTimer = setInterval(() => {
+      if (releaseRootIfCoreOwns()) clearInterval(rootTimer)
+    }, 1000)
+    // 0.2.x 没有 exact '/'：5 秒后确认不是"晚注册"，停掉定时器，保留根前缀闸门。
+    const rootGiveUp = setTimeout(() => {
+      if (!releaseRootIfCoreOwns()) clearInterval(rootTimer)
+    }, 5000)
+    ctx.effect(() => () => {
+      clearInterval(rootTimer)
+      clearTimeout(rootGiveUp)
+    }, 'dsh-webui-oauth: root route release timer')
+  }
 }
 
 // ---------------- CLI：node index.js audit [--limit N] ----------------

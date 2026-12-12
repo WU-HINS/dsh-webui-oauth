@@ -428,13 +428,16 @@ IdP 侧日志确认完整往返：`discovery → jwks → authorize(issued code)
 - 注册 `connection.authentication` Provider，把会话 Cookie / 设备 Bearer 映射为核心 Peer；
 - 公开端点标 `auth: 'anonymous'`（登录、初始化、OIDC、设备页/授权、中转子窗口）；
 - 受保护端点保持 `required`，由 Provider 放行；
-- Peer 按会话/设备缓存，登出/过期/吊销时释放；认证关闭时使用匿名 Peer。
+- Peer 按会话/设备缓存，登出/过期/吊销时释放；认证关闭时使用匿名 Peer；
+- 核心注册了 exact `/` 时让出本插件的根前缀 `''`，避免 `readResource('index.html')`
+  命中 handler 而返回 404（0.9.1）；
+- 0.3.0 的 `serveResource` 多出的 `signal` / `peer` 参数一并传入（0.9.1）。
 
-升级到 0.9.0 后无需改配置；重启 dsh 即生效。若核心仍是 0.2.x，Provider 不会被注册，
+升级到 0.9.1 后无需改配置；重启 dsh 即生效。若核心仍是 0.2.x，Provider 不会被注册，
 行为与 0.8.x 一致。
 
-实测（dsh 0.3.0-rc.1）：登录页 200；无 Cookie 的受保护端点 401；带 Cookie / 设备 Bearer
-的受保护端点 200；吊销后 401。
+实测（dsh 0.3.0-rc.1）：`/` 200（真实 index.html）；登录页 200；无 Cookie 的受保护端点
+401；带 Cookie / 设备 Bearer 的受保护端点 200；吊销后 401。
 
 ## 设备授权（App / CLI，OAuth 2.1 device flow）
 

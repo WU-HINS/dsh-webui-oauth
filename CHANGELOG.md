@@ -2,6 +2,41 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.1
+
+修复 dsh 0.3.0 上认证通过后仍然 **404** 的问题。
+
+### 根因
+
+0.3.0 的 `remote-connection` 注册了 **exact `/`** 路由，它的 `readRoot` 会调用
+`webServer.readResource('index.html')`。本插件还注册着 **prefix `''`** 的 handler，
+`readResource` 按 exact → 最长 prefix → fallback 匹配时命中这个 handler（不是 resource），
+于是直接返回 404。HTTP 的 `/index.html` 反而正常，因为它走的是插件自己的 `serveFallback`。
+
+### 修复
+
+- 检测到核心已有 exact `/` 时，**让出根前缀 `''`**，由核心的 `/` + `frontend-static`
+  处理页面；0.2.x（没有 exact `/`）仍保留原来的根闸门；
+- 0.3.0 的 `serveResource(req, res, target, resource, signal, peer)` 比 0.2.x 多两个参数：
+  现在传入一个与响应关闭绑定的 `AbortSignal` 和当前 `peer`；否则静态前端渲染 index 时会
+  因 `pagePeer.signal` / `signal.aborted` 抛错；
+- 根处理器接收核心传入的第三个参数 `peer`，并透传给 `serveFallback`；
+- `gateFallback` 也透传 `peer`。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+| 请求 | 结果 |
+|---|---|
+| `GET /`（会话 Cookie） | **200**（49840 bytes，真实 index.html） |
+| `GET /index.html` | 200 |
+| `GET /dsh-webui-oauth/status` | 200 |
+| 无 Cookie 的受保护端点 | 401 |
+
+### 测试
+
+- `core-auth` 新增 2 项：核心已有 `/` 时根前缀被让出；
+- 全量 25 个测试文件、720 项断言通过。
+
 ## 0.9.0
 
 适配 dsh **0.3.0** 的核心认证门（`webserver/authorize` + `connection.authentication`）。

@@ -32,7 +32,8 @@ function restore() {
 }
 for (const f of RUNTIME) { try { unlinkSync(join(DATA_DIR, f)) } catch (e) { /* ignore */ } }
 
-function makeHarness() {
+function makeHarness(options = {}) {
+  const coreRoot = options.coreRoot === true
   let credsText = null
   let oidcText = null
   const routes = new Map()
@@ -65,9 +66,9 @@ function makeHarness() {
     port: 3080,
     prefixes: new Map([['/api', {}], ['', {}], ['/plugins', {}]]),
     upgrades: new Map([['/api/remote.mux', {}]]),
-    exact: new Map(),
+    exact: new Map(coreRoot ? [['/', { kind: 'exact', path: '/', auth: 'anonymous', resource: async () => new Response('index') }]] : []),
     fallback: undefined,
-    register(r) { routes.set(r.path, r); return r },
+    register(r) { routes.set(r.path, r); return () => routes.delete(r.path) },
   }
   const ctx = {
     fs: {
@@ -221,7 +222,16 @@ try {
   eq('设备吊销后 → undefined', provider.authenticate(authRequest(null, 'Bearer ' + accessToken)), undefined)
   eq('设备 Peer 已释放', devicePeer.disposed, true)
 
-  console.log('\n— 4. 认证关闭时返回匿名 Peer —')
+  console.log('\n— 4. 核心已有 / 时让出根前缀 —')
+  {
+    const h3 = makeHarness({ coreRoot: true })
+    h3.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+    await applyPlugin(h3.ctx)
+    eq('根前缀已让出（避免 readResource 404）', h3.routes.has(''), false)
+    eq('exact / 仍在核心', h3.webServer.exact.has('/'), true)
+  }
+
+  console.log('\n— 5. 认证关闭时返回匿名 Peer —')
   const h2 = makeHarness()
   h2.setCreds(null)
   await applyPlugin(h2.ctx)
