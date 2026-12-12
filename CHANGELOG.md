@@ -2,6 +2,39 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.6
+
+修复核心 401 页的 OAuth 按钮“存在但看不见”。
+
+### 根因
+
+0.9.3 把按钮追加在 `</body>` 前。核心 401 页的布局是：
+
+```html
+<body><main class="page"><section id="auth-card" class="card">…</section></main><script>…</script></body>
+```
+
+按钮因此落在 `<main>` 之外的 body 末尾。核心页的居中/弹性布局把它挤到视口外，
+HTML 里能 grep 到，但浏览器看不到。
+
+### 修复
+
+- 优先注入到 `#auth-card` 的 `</section>` 之前（卡片内部，方法按钮下方）；
+- 没有 card 时退到 `</main>` 前；
+- 再退到 `</body>` 前；
+- 仍跳过已注入的页面，避免重复。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+- `GET /`（无 Cookie）：401，按钮位于 `<section id="auth-card">` 内
+  （`<section>` 3949 < 按钮 5048 < `</section>` 5387）；
+- `/pairing/client.js`：200（0.9.5 的 auth 策略修复一并包含）。
+
+### 测试
+
+- `core-auth` 新增 1 项：按钮位于 auth-card 内；
+- 全量 25 个测试文件、751 项断言通过。
+
 ## 0.9.5
 
 修复核心匿名资源被插件闸门误 401（如 `/pairing/client.js`）。

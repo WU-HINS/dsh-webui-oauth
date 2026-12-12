@@ -5470,6 +5470,14 @@ export async function apply(ctx) {
   const injectOauthLogin = (html) => {
     if (typeof html !== 'string' || html.length === 0) return html
     if (html.includes('id="dsh-wua-oauth-login"')) return html
+    // 必须放进 auth-card 里：核心 401 页的 body 是居中布局，追加在 </body> 前
+    // 会变成 main 的兄弟节点（横向/视口外），用户根本看不到。
+    const section = html.indexOf('</section>')
+    if (html.includes('id="auth-card"') && section > 0) {
+      return html.slice(0, section) + oauthLoginSnippet + html.slice(section)
+    }
+    const main = html.indexOf('</main>')
+    if (main > 0) return html.slice(0, main) + oauthLoginSnippet + html.slice(main)
     if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, oauthLoginSnippet + '</body>')
     return html + oauthLoginSnippet
   }

@@ -246,7 +246,7 @@ try {
     const h401 = makeHarness({ coreRoot: true })
     h401.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
     h401.webServer.exact.get('/').resource = async () => new Response(
-      '<html><body>Connect to this Host</body></html>',
+      '<html><body><main><section id="auth-card"><h1>Connect to this Host</h1></section></main></body></html>',
       { status: 401, headers: { 'content-type': 'text/html; charset=utf-8' } },
     )
     await applyPlugin(h401.ctx)
@@ -255,6 +255,9 @@ try {
     eq('401 仍为 401', res.status, 401)
     eq('注入 OAuth 登录按钮', body.includes('id="dsh-wua-oauth-login"'), true)
     eq('按钮指向插件登录页', body.includes('/dsh-webui-oauth/login'), true)
+    const btnAt = body.indexOf('id="dsh-wua-oauth-login"')
+    const cardEnd = body.indexOf('</section>')
+    eq('按钮位于 auth-card 内（不在视口外）', btnAt > 0 && btnAt < cardEnd, true)
 
     const markerReq = new Request('http://dsh.test/', { headers: { cookie: 'dsh_wua_used=1' } })
     const markerRes = await h401.webServer.exact.get('/').resource(markerReq, undefined)
