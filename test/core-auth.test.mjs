@@ -240,7 +240,48 @@ try {
     eq('exact / 仍在核心', h3.webServer.exact.has('/'), true)
   }
 
-  console.log('\n— 5. 跨站顶层导航兼容 —')
+  console.log('\n— 5. 核心 401 页注入 OAuth 按钮 —')
+  {
+    const h401 = makeHarness({ coreRoot: true })
+    h401.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+    h401.webServer.exact.get('/').resource = async () => new Response(
+      '<html><body>Connect to this Host</body></html>',
+      { status: 401, headers: { 'content-type': 'text/html; charset=utf-8' } },
+    )
+    await applyPlugin(h401.ctx)
+    const res = await h401.webServer.exact.get('/').resource(new Request('http://dsh.test/'), undefined)
+    const body = await res.text()
+    eq('401 仍为 401', res.status, 401)
+    eq('注入 OAuth 登录按钮', body.includes('id="dsh-wua-oauth-login"'), true)
+    eq('按钮指向插件登录页', body.includes('/dsh-webui-oauth/login'), true)
+  }
+  {
+    const h200 = makeHarness({ coreRoot: true })
+    h200.setCreds(null)
+    await applyPlugin(h200.ctx)
+    const res = await h200.webServer.exact.get('/').resource(new Request('http://dsh.test/'), undefined)
+    eq('200 页面不注入', await res.text(), 'index')
+  }
+  {
+    const h401b = makeHarness({ coreRoot: true })
+    h401b.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+    h401b.webServer.exact.get('/').resource = async () => new Response(
+      '<html><body>Connect to this Host</body></html>',
+      { status: 401, headers: { 'content-type': 'text/html; charset=utf-8' } },
+    )
+    await applyPlugin(h401b.ctx)
+    const login = await call(h401b, '/dsh-webui-oauth/login', {
+      method: 'POST', headers: jsonHeaders(),
+      body: JSON.stringify({ username: 'admin', password: 'Admin#Passw0rd!' }),
+    })
+    eq('已有会话登录成功', !!login.cookie, true)
+    const req = new Request('http://dsh.test/', { headers: { cookie: 'dsh_wua_session=' + login.cookie } })
+    const res = await h401b.webServer.exact.get('/').resource(req, undefined)
+    eq('已有会话时 401 交给插件', res.status, 302)
+    eq('跳转到插件登录页', res.headers.get('location'), '/dsh-webui-oauth/login')
+  }
+
+  console.log('\n— 6. 跨站顶层导航兼容 —')
   {
     const h4 = makeHarness()
     h4.setCreds(null)
@@ -260,7 +301,47 @@ try {
     }
   }
 
-  console.log('\n— 6. 认证关闭时返回匿名 Peer —')
+  console.log('\n— 7. 会话吊销正常 —')
+  {
+    const h7 = makeHarness()
+    h7.setCreds(JSON.stringify({ v: 3, username: 'admin', hash: await hashPassword('Admin#Passw0rd!'), ttl: 12 }))
+    await applyPlugin(h7.ctx)
+    const provider = h7.providers[0]
+    const login = (body) => call(h7, '/dsh-webui-oauth/login', { method: 'POST', headers: jsonHeaders(), body: JSON.stringify(body) })
+    const a = await login({ username: 'admin', password: 'Admin#Passw0rd!' })
+    const b = await login({ username: 'admin', password: 'Admin#Passw0rd!' })
+    eq('两个会话都建立', !!a.cookie && !!b.cookie, true)
+    const peerA = provider.authenticate(authRequest(a.cookie))
+    const peerB = provider.authenticate(authRequest(b.cookie))
+    eq('两个会话都有 Peer', !!peerA && !!peerB, true)
+
+    const list = await call(h7, '/dsh-webui-oauth/sessions', { headers: { cookie: 'dsh_wua_session=' + a.cookie } })
+    const dup = list.json && list.json.sessions[0] && list.json.sessions[0].duplicateIds
+    eq('同指纹旧会话被列出', Array.isArray(dup) && dup.length >= 1, true)
+    const revoked = await call(h7, '/dsh-webui-oauth/sessions/revoke-one', {
+      method: 'POST', headers: jsonHeaders(a.cookie),
+      body: JSON.stringify({ id: dup[0] }),
+    })
+    eq('单条吊销成功', revoked.json && revoked.json.ok, true)
+    eq('被吊销会话 provider 拒绝', provider.authenticate(authRequest(b.cookie)), undefined)
+    eq('被吊销的 Peer 已释放', peerB.disposed, true)
+    eq('当前会话 Peer 保持', provider.authenticate(authRequest(a.cookie)) === peerA, true)
+
+    const c = await login({ username: 'admin', password: 'Admin#Passw0rd!' })
+    const peerC = provider.authenticate(authRequest(c.cookie))
+    eq('新会话 Peer', !!peerC, true)
+    const revokeAll = await call(h7, '/dsh-webui-oauth/sessions/revoke', {
+      method: 'POST', headers: jsonHeaders(a.cookie),
+      body: JSON.stringify({ current: 'Admin#Passw0rd!' }),
+    })
+    eq('吊销其他会话成功', revokeAll.json && revokeAll.json.ok, true)
+    eq('其他会话 provider 拒绝', provider.authenticate(authRequest(c.cookie)), undefined)
+    eq('其他会话 Peer 已释放', peerC.disposed, true)
+    const still = await call(h7, '/dsh-webui-oauth/status', { headers: { cookie: 'dsh_wua_session=' + a.cookie } })
+    eq('当前会话仍然有效', still.status, 200)
+  }
+
+  console.log('\n— 8. 认证关闭时返回匿名 Peer —')
   const h2 = makeHarness()
   h2.setCreds(null)
   await applyPlugin(h2.ctx)

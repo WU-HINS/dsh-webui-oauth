@@ -5437,6 +5437,68 @@ export async function apply(ctx) {
   // 0.3.0 的 remote-connection 注册了 exact '/' route，并调用 webServer.readResource('index.html')。
   // 如果本插件还占着 prefix '' 的 handler，readResource 会匹配到这个 handler（不是 resource），
   // 直接返回 404。核心已有 '/' 时让出根前缀，由核心的 '/' + frontend-static 处理。
+  // 0.3.0 的核心 401 页（remote-connection 的 "Connect to this Host"）没有 oauth 入口。
+  // 包一层 exact '/' 的 resource，在 401 HTML 的 </body> 前追加一个按钮，交给本插件登录。
+  let coreRootWrapped = false
+  let coreRootRestore = null
+  const oauthLoginSnippet = '<div id="dsh-wua-oauth-login" style="margin:18px auto 0;max-width:360px;text-align:center">'
+    + '<p style="margin:0 0 8px;font-size:13px;opacity:.7">或</p>'
+    + '<a href="/dsh-webui-oauth/login" style="display:inline-block;padding:9px 18px;border:1px solid currentColor;border-radius:8px;text-decoration:none;font-size:13px;color:inherit">交由 OAuth 插件登录</a>'
+    + '</div>'
+  const injectOauthLogin = (html) => {
+    if (typeof html !== 'string' || html.length === 0) return html
+    if (html.includes('id="dsh-wua-oauth-login"')) return html
+    if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, oauthLoginSnippet + '</body>')
+    return html + oauthLoginSnippet
+  }
+  const wrapCoreRoot = () => {
+    if (coreRootWrapped) return true
+    try {
+      const exact = ctx.webServer && ctx.webServer.exact
+      const root = exact && typeof exact.get === 'function' ? exact.get('/') : undefined
+      if (!root || typeof root.resource !== 'function') return false
+      const original = root.resource
+      root.resource = async (request, admitted) => {
+        const response = await original(request, admitted)
+        try {
+          if (response && response.status === 401) {
+            // 已有本插件会话（OAuth/密码登录过）：不显示核心登录页，交给插件做
+            // 正常的全链路跳转（登录页检测到有效会话 → 回 postLoginRedirect）。
+            if (enabledFlag && checkRequest(authRequestOf(request))) {
+              return new Response(null, {
+                status: 302,
+                headers: { location: '/dsh-webui-oauth/login', 'cache-control': 'no-store' },
+              })
+            }
+            const ct = response.headers && typeof response.headers.get === 'function'
+              ? (response.headers.get('content-type') || '')
+              : ''
+            if (ct.includes('text/html')) {
+              const html = await response.clone().text()
+              return new Response(injectOauthLogin(html), {
+                status: response.status,
+                statusText: response.statusText,
+                headers: response.headers,
+              })
+            }
+          }
+        } catch (e) { /* 保持原响应 */ }
+        return response
+      }
+      coreRootWrapped = true
+      coreRootRestore = () => {
+        try { root.resource = original } catch (e) { /* ignore */ }
+        coreRootWrapped = false
+        coreRootRestore = null
+      }
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(() => () => { if (coreRootRestore) coreRootRestore() }, 'dsh-webui-oauth: oauth login button on core page')
+      }
+      return true
+    } catch (e) {
+      return false
+    }
+  }
   const releaseRootIfCoreOwns = () => {
     try {
       const exact = ctx.webServer && ctx.webServer.exact
@@ -5446,6 +5508,7 @@ export async function apply(ctx) {
         rootRouteOff = null
         try { off() } catch (e) { /* ignore */ }
       }
+      wrapCoreRoot()
       return true
     } catch (e) {
       return false
