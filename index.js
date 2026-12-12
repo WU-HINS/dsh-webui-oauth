@@ -2008,7 +2008,7 @@ function installRouteGate(ctx, checkRequest, log, options) {
   const wrapHttp = (route, opts) => {
     const original = route.handler
     const loopbackDeputy = !!(opts && opts.loopbackDeputy)
-    const wrapped = async (req, res) => {
+    const wrapped = async (req, res, peer) => {
       if (!checkRequest(req)) {
         // 区分「浏览器导航」与「API 调用」：
         //   - 面板/页面（GET/HEAD 且 Accept 含 text/html）→ 302 回登录页，
@@ -2046,9 +2046,9 @@ function installRouteGate(ctx, checkRequest, log, options) {
       // 记录本次 /api 请求的 Host：官方 DeepSeek 登录的 startSignIn 需要据此
       // 选择回环回调 origin（同一 host，cookie 才能对上）。仅 /api 需要。
       if (route.path === API_PREFIX) {
-        return apiRequestStore.run({ host: (req.headers && req.headers.host) || '' }, () => original(req, res))
+        return apiRequestStore.run({ host: (req.headers && req.headers.host) || '' }, () => original(req, res, peer))
       }
-      return original(req, res)
+      return original(req, res, peer)
     }
     // 供「回调中转」在服务端内部重放 /oauth/callback：直接调用原始 handler，
     // 绕过闸门的会话检查（中转端点自己已经做了 checkRequest）。
@@ -2058,8 +2058,8 @@ function installRouteGate(ctx, checkRequest, log, options) {
   }
   const wrapUpgrade = (route) => {
     const original = route.handler
-    const wrapped = (req, socket, head) => {
-      if (checkRequest(req)) return original(req, socket, head)
+    const wrapped = (req, socket, head, peer) => {
+      if (checkRequest(req)) return original(req, socket, head, peer)
       rejectUpgrade401(socket)
     }
     route.handler = wrapped

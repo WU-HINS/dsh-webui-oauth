@@ -2,6 +2,42 @@
 
 本文件记录每个版本的**用户可见**变更。破坏性变更与升级动作单独标注。
 
+## 0.9.7
+
+修复登录后卡在加载：路由/升级包装没有把核心 admission 的 Peer 传给原始 handler。
+
+### 根因
+
+0.3.0 的核心在 `webserver/authorize` 通过后，会把 Peer 作为 handler 的第三个参数传入：
+
+```js
+await responder.handler(req, res, admission.peer)
+```
+
+本插件的 `wrapHttp` / `wrapUpgrade` 只声明了 `(req, res)` / `(req, socket, head)`，
+把 Peer 丢掉了。核心的 `/api` 与 WebSocket 处理器拿不到身份，于是请求挂起——
+页面 index 正常、资源正常，但 SPA 的 API/WS 一直等，表现为“卡在加载”。
+
+### 修复
+
+- `wrapHttp` 接收并透传 `peer`，包括 `/api` 的 `apiRequestStore.run` 分支；
+- `wrapUpgrade` 接收并透传 `peer`；
+- 路由闸门、fallback 资源、根处理器现在全链路都携带同一个核心 Peer。
+
+### 实测（真实 dsh 0.3.0-rc.1）
+
+| 请求 | 结果 |
+|---|---|
+| `/api/version`（无效端点） | **404 not found**（不再挂起） |
+| `/api/remote.mux` WebSocket 升级 | **101 Switching Protocols** |
+| `/dsh-webui-oauth/status` | 200 |
+| `/` | 200 |
+
+### 测试
+
+- `gate-default-deny` 新增 2 项：HTTP 路由与 upgrade 路由都收到核心 Peer；
+- 全量 25 个测试文件、753 项断言通过。
+
 ## 0.9.6
 
 修复核心 401 页的 OAuth 按钮“存在但看不见”。

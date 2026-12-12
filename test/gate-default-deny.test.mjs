@@ -115,8 +115,22 @@ console.log('\n— 2. 已注册的第三方读接口必须被默认拒绝 —')
   const anonRoute = route('exact', '/pairing/client.js')
   anonRoute.auth = 'anonymous'
   const anonOrig = anonRoute.handler
+  // 核心 0.3.0 会把 admission Peer 作为第三个参数传给路由；闸门必须透传，
+  // 否则 /api 与 WebSocket 会在核心侧拿不到身份而挂起。
+  let seenPeer = null
+  const peerRoute = {
+    kind: 'exact',
+    path: '/peer-check',
+    handler: async (req, res, peer) => { seenPeer = peer; res.writeHead(200); res.end('ok') },
+  }
+  let seenUpgradePeer = null
+  const peerUpgrade = {
+    kind: 'upgrade',
+    path: '/peer-ws',
+    handler: (req, socket, head, peer) => { seenUpgradePeer = peer },
+  }
 
-  for (const r of [update, font, wallpaper, upload, login, configure, oauthCb, anonRoute]) ws.exact.set(r.path, r)
+  for (const r of [update, font, wallpaper, upload, login, configure, oauthCb, anonRoute, peerRoute]) ws.exact.set(r.path, r)
   for (const r of [api, plugins, ueg, bg]) ws.prefixes.set(r.path, r)
   ws.upgrades.set('/api/remote.mux', route('upgrade', '/api/remote.mux'))
   ws.upgrades.set('/third-party/ws', route('upgrade', '/third-party/ws'))
@@ -151,6 +165,19 @@ console.log('\n— 2. 已注册的第三方读接口必须被默认拒绝 —')
   eq('匿名路由匿名放行', (await call(anonRoute)).status, 200)
   eq('匿名路由未被替换', anonRoute.handler, anonOrig)
 
+  console.log('  · 核心 admission Peer 必须透传（/api、WebSocket）')
+  {
+    const peerRes = makeRes()
+    await peerRoute.handler(authed(), peerRes, { id: 'peer-1' })
+    eq('HTTP 路由收到核心 Peer', seenPeer && seenPeer.id, 'peer-1')
+    eq('HTTP 路由正常响应', peerRes.status, 200)
+  }
+  {
+    ws.upgrades.set(peerUpgrade.path, peerUpgrade)
+    peerUpgrade.handler(authed(), {}, Buffer.alloc(0), { id: 'peer-2' })
+    eq('upgrade 路由收到核心 Peer', seenUpgradePeer && seenUpgradePeer.id, 'peer-2')
+  }
+
   console.log('  · 官方登录回调：受会话保护，不放行匿名')
   eq('OAuth 回跳匿名被拒', (await call(oauthCb)).status, 401)
   eq('OAuth 回跳带会话放行', (await call(oauthCb, authed())).status, 200)
@@ -184,7 +211,7 @@ console.log('\n— 2. 已注册的第三方读接口必须被默认拒绝 —')
   const st = gate.stats()
   eq('报告了包装的 exact 数量', st.wrappedExact >= 4, true)
   eq('报告了包装的 prefix 数量', st.wrappedPrefix >= 4, true)
-  eq('报告了包装的 upgrade 数量', st.wrappedUpgrade, 2)
+  eq('报告了包装的 upgrade 数量', st.wrappedUpgrade, 3)
   eq('报告了 fallback 已包装', st.wrappedFallback, 1)
 
   gate.undo()
